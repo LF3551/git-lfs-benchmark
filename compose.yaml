@@ -1,0 +1,12 @@
+services:
+  bench:
+    image: alpine:3.21
+    working_dir: /work
+    volumes:
+      - .:/work:ro
+    command:
+      - sh
+      - -c
+      - |
+        apk add --no-cache git git-lfs git-daemon python3 >/dev/null &&
+        python3 /work/benchmark.py
