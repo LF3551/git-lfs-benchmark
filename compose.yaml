@@ -1,6 +1,6 @@
 services:
   bench:
-    image: alpine:3.21
+    image: alpine:3.25
     working_dir: /work
     volumes:
       - .:/work:ro

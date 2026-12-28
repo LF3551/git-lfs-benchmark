@@ -8,13 +8,17 @@ Builds two identical 40-commit repositories served over Smart HTTP + Git LFS Bat
     incompressible binary blobs).
   - `lfs.git`: exact same 40-commit history, with `assets/*.bin` tracked by Git LFS from commit 1.
 
-Part 1 — Measures 6 HTTP clone strategies (4 runs each, median of last 3):
+Part 1 — Measures 7 HTTP clone strategies (4 runs each, median of last 3):
   1. Full `git clone` (plain Git, no LFS)
   2. `git clone` with Git LFS enabled (`git lfs install`)
   3. `GIT_LFS_SKIP_SMUDGE=1 git clone` (LFS pointer-only CI checkout)
   4. Native blobless partial clone: `git clone --filter=blob:none` (plain Git, no LFS)
+  4b. Native size-limited partial clone: `git clone --filter=blob:limit=1m` (history of files under 1 MiB stays local)
   5. Native shallow clone: `git clone --depth 1` (plain Git, no LFS)
   6. Native blobless + sparse checkout: `git clone --filter=blob:none --sparse` + `sparse-checkout set src/backend`
+
+After each clone it also runs `git blame` on a file that changed in all 40 commits and
+`git log -p -- src/backend`, and counts the HTTP requests those history reads trigger.
 
 Part 2 — Verifies 3 operational & billing traps:
   T1. Double-disk tax: a 32 MiB LFS working tree occupies 64 MiB locally (.git/lfs/objects + checkout).
@@ -130,6 +134,10 @@ def populate_history(work: Path, remote_url: str, use_lfs: bool) -> None:
         # Modify a few source files on every commit so git blame & log have rich history
         target_py = work / f"src/backend/service_{commit_idx % 60:02d}.py"
         target_py.write_text(target_py.read_text(encoding="utf-8") + f"\n# rev {commit_idx}\n", encoding="utf-8")
+        # One file changes in every commit, so `git blame` on it needs 40 historical blobs
+        core_py = work / "src/backend/core.py"
+        with core_py.open("a", encoding="utf-8") as fh:
+            fh.write(f"SETTING_{commit_idx} = {commit_idx * 7}\n")
 
         dt = f"2026-11-{(commit_idx % 28) + 1:02d}T10:{commit_idx % 60:02d}:00Z"
         run(["git", "add", "-A"], cwd=work)
@@ -164,6 +172,7 @@ def measure_clone_mode(tmp_base: Path, label: str, clone_fn, expect_full_assets:
     blame_ok = False
     offline_old_checkout_ok = False
     asset0_bytes = 0
+    history: dict[str, object] = {}
 
     for run_idx in range(4):
         dest = tmp_base / f"clone_{label}_{run_idx}"
@@ -174,6 +183,28 @@ def measure_clone_mode(tmp_base: Path, label: str, clone_fn, expect_full_assets:
         clone_fn(dest)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         durations_ms.append(dt_ms)
+
+        if run_idx == 2:
+            # History reads while the server is still reachable: what do they fetch on demand?
+            reset_http_stats()
+            t1 = time.perf_counter()
+            blame_res = run(["git", "blame", "src/backend/core.py"], cwd=dest, check=False)
+            blame_ms = (time.perf_counter() - t1) * 1000.0
+            blame_stats = get_http_stats()
+            reset_http_stats()
+            t1 = time.perf_counter()
+            log_res = run(["git", "log", "-p", "--", "src/backend"], cwd=dest, check=False)
+            log_ms = (time.perf_counter() - t1) * 1000.0
+            log_stats = get_http_stats()
+            history = {
+                "blame_core_py_ms": round(blame_ms, 1),
+                "blame_core_py_http_requests": blame_stats["total_http_requests"],
+                "blame_core_py_network_kib": round(blame_stats["total_response_bytes"] / 1024, 1),
+                "log_p_src_backend_ms": round(log_ms, 1),
+                "log_p_src_backend_http_requests": log_stats["total_http_requests"],
+                "log_p_src_backend_network_kib": round(log_stats["total_response_bytes"] / 1024, 1),
+                "log_p_ok": log_res.returncode == 0,
+            }
 
         if run_idx == 3:
             last_stats = get_http_stats()
@@ -189,7 +220,7 @@ def measure_clone_mode(tmp_base: Path, label: str, clone_fn, expect_full_assets:
 
             # Check whether full 40-commit history is available for git blame / git rev-list --count HEAD
             rev_count = int(run(["git", "rev-list", "--count", "HEAD"], cwd=dest).stdout.strip())
-            blame_res = run(["git", "blame", "src/backend/service_01.py"], cwd=dest, check=False)
+            blame_res = run(["git", "blame", "src/backend/core.py"], cwd=dest, check=False)
             blame_ok = (rev_count == 40) and (blame_res.returncode == 0)
 
             # Check offline checkout of historical commit HEAD~20 (simulate offline by breaking remote URL!)
@@ -203,6 +234,7 @@ def measure_clone_mode(tmp_base: Path, label: str, clone_fn, expect_full_assets:
         "median_ms": round(statistics.median(durations_ms[1:]), 1),
         "all_runs_ms": [round(x, 1) for x in durations_ms],
         "network_mib": round(last_stats["total_response_bytes"] / MIB, 2),
+        "network_kib": round(last_stats["total_response_bytes"] / 1024, 1),
         "git_pack_mib": round(last_stats["git_response_bytes"] / MIB, 2),
         "lfs_download_mib": round(last_stats["lfs_response_bytes"] / MIB, 2),
         "http_requests": last_stats["total_http_requests"],
@@ -212,6 +244,7 @@ def measure_clone_mode(tmp_base: Path, label: str, clone_fn, expect_full_assets:
         "total_disk_mib": round((git_dir_b + worktree_b) / MIB, 2),
         "head_binary_bytes": asset0_bytes,
         "full_40_commit_blame": blame_ok,
+        "history_reads_after_clone": history,
         "offline_checkout_head_minus_20": offline_old_checkout_ok,
     }
 
@@ -351,6 +384,11 @@ def main() -> None:
                     base,
                     "blobless",
                     lambda d: run(["git", "clone", "--filter=blob:none", f"{BASE_URL}/plain.git", str(d)]),
+                ),
+                "4b_blob_limit_1m_partial_clone": measure_clone_mode(
+                    base,
+                    "bloblimit",
+                    lambda d: run(["git", "clone", "--filter=blob:limit=1m", f"{BASE_URL}/plain.git", str(d)]),
                 ),
                 "5_shallow_clone_depth_1": measure_clone_mode(
                     base,
